@@ -1,0 +1,9 @@
+name = "barriers"
+version = "1.0.0"
+defaultTargets = ["AuditAxioms"]
+
+[[lean_lib]]
+name = "Barriers"
+
+[[lean_lib]]
+name = "AuditAxioms"

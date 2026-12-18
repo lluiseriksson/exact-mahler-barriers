@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Exact certificates and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements-test.txt
+      - name: Verify file checksums
+        run: sha256sum -c SHA256SUMS
+      - name: Exact certificate verifier (zero float)
+        run: |
+          python scripts/verify_zero_float.py | tee verifier.txt
+          grep -qx 'AST_AUDIT=(0,0,0)' verifier.txt
+      - name: Regenerated certificates match the committed ones
+        run: |
+          git diff --exit-code -- certificates MANIFEST.json
+          sha256sum -c SHA256SUMS
+      - name: Adversarial tests
+        run: pytest -v -W error
+
+  lean:
+    name: Lean 4.36.0 build and axiom audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check toolchain pin
+        run: test "$(cat lean/lean-toolchain)" = "leanprover/lean4:v4.36.0"
+      - name: Forbidden Lean tokens
+        run: |
+          if grep -nE '\b(sorry|admit|axiom|native_decide|unsafe|extern|implemented_by|partial|csimp|grind)\b' lean/*.lean; then
+            echo "Forbidden token found"; exit 1
+          fi
+          echo "No forbidden tokens"
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
+          sh elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Clean build with warnings as errors
+        working-directory: lean
+        run: |
+          lean --version
+          (lake clean && lake build --wfail) 2>&1 | tee ../lake.txt
+          test "${PIPESTATUS[0]}" -eq 0
+      - name: Axiom audit of every theorem
+        run: |
+          python3 - lake.txt <<'PY'
+          import re, sys
+          from pathlib import Path
+          src = Path("lean/Barriers.lean").read_text()
+          require = re.findall(r"^theorem (\w+)", src, re.M)
+          reports = re.findall(r"'Barriers\.(\w+)' (?:depends on axioms: \[(.*?)\]|does not depend on any axioms)", Path(sys.argv[1]).read_text())
+          if not require or sorted(require) != sorted(r[0] for r in reports):
+              raise SystemExit("Missing or repeated audit report")
+          for name, items in reports:
+              if items and not set(items.split(", ")) <= {"propext", "Quot.sound", "Classical.choice"}:
+                  raise SystemExit(name + " failed the dependency audit")
+          if re.findall(r"^import (.*)", src, re.M) != ["Init"]:
+              raise SystemExit("Non-Init import")
+          print(len(reports), "theorems audited, standard axioms only")
+          PY
